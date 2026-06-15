@@ -2,76 +2,61 @@ package hal
 
 import (
 	"context"
-	"net/url"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes hal as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/hal-cli/hal"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// hal:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone hal binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the hal driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the HAL Open Archive kit driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and identity for the hal binary.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "hal",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "hal",
-			Short:  "A command line for hal.",
-			Long: `A command line for hal.
+			Short:  "A command line for HAL Open Archive (archives-ouvertes.fr).",
+			Long: `A command line for HAL Open Archive (archives-ouvertes.fr).
 
-hal reads public hal data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+hal reads public research publications from the HAL open archive,
+which hosts over 4.5 million French and international academic papers.
+No API key required.`,
+			Site: "https://hal.science",
 			Repo: "https://github.com/tamnd/hal-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and all commands onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `hal page` and
-	// `ant get hal://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{Name: "search", Group: "read", List: true,
+		Summary: "Full-text search across all publications (--limit, --start)",
+		Args:    []kit.Arg{{Name: "query", Help: "text search query"}}}, searchDocs)
 
-	// List op: members of a page, the home of `hal links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// hal://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{Name: "document", Group: "read", Single: true,
+		Summary:  "Fetch a single publication by HAL ID (e.g. hal-04987097)",
+		URIType:  "document",
+		Resolver: true,
+		Args:     []kit.Arg{{Name: "hal-id", Help: "HAL document ID"}}}, getDocument)
+
+	kit.Handle(app, kit.OpMeta{Name: "domain", Group: "read", List: true,
+		Summary: "List publications in a domain: math, physics, cs, bio, econ (--limit, --start)",
+		Args:    []kit.Arg{{Name: "name", Help: "domain name (math, physics, cs, bio, econ)"}}}, searchDomain)
+
+	kit.Handle(app, kit.OpMeta{Name: "recent", Group: "read", List: true,
+		Summary: "Most recently modified publications (--limit)"}, recentDocs)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Client from the kit-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +67,114 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	Query  string  `kit:"arg"          help:"text search query"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Start  int     `kit:"flag"         help:"offset for pagination"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type documentInput struct {
+	HalID  string  `kit:"arg"    help:"HAL document ID (e.g. hal-04987097)"`
+	Client *Client `kit:"inject"`
+}
+
+type domainInput struct {
+	Name   string  `kit:"arg"          help:"domain name (math, physics, cs, bio, econ)"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Start  int     `kit:"flag"         help:"offset for pagination"`
+	Client *Client `kit:"inject"`
+}
+
+type recentInput struct {
 	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func searchDocs(ctx context.Context, in searchInput, emit func(*Document) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+	docs, _, err := in.Client.Search(ctx, in.Query, limit, in.Start)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, d := range docs {
+		if err := emit(d); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full hal.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized hal reference: %q", input)
+func getDocument(ctx context.Context, in documentInput, emit func(*Document) error) error {
+	d, err := in.Client.GetDocument(ctx, in.HalID)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	return emit(d)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func searchDomain(ctx context.Context, in domainInput, emit func(*Document) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	docs, _, err := in.Client.SearchByDomain(ctx, in.Name, limit, in.Start)
+	if err != nil {
+		return err
+	}
+	for _, d := range docs {
+		if err := emit(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recentDocs(ctx context.Context, in recentInput, emit func(*Document) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	docs, err := in.Client.Recent(ctx, limit)
+	if err != nil {
+		return err
+	}
+	for _, d := range docs {
+		if err := emit(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- URI driver: pure string functions ---
+
+// Classify turns any accepted input into (type, id). Any non-empty string
+// is treated as a document ID.
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	id = strings.TrimSpace(input)
+	if id == "" {
+		return "", "", errs.Usage("empty HAL reference")
+	}
+	return "document", id, nil
+}
+
+// Locate returns the canonical https URL for a (type, id) pair.
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	if uriType != "document" {
 		return "", errs.Usage("hal has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+	return "https://hal.science/" + strings.TrimSpace(id), nil
 }
