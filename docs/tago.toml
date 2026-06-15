@@ -1,0 +1,10 @@
+title       = "hal"
+baseURL     = "https://hal-cli.tamnd.com/"
+description = "A command line for hal."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/hal-cli"
